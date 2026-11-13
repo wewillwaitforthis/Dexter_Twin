@@ -1,0 +1,130 @@
+<!doctype html>
+<!--
+  index.html  -  the page you open in the Meta Quest Browser.
+
+  What it does:
+    1. You press "Enter VR" (or "Enter passthrough" to see the real room).
+    2. Every frame, it reads the RIGHT controller: its position and its buttons.
+    3. About 30 times a second it sends that to vr_server.py as a JSON message.
+
+  It uses WebXR, the browser's built-in way to talk to VR headsets.
+  Once you are inside VR you can't see this page, so watch the vr_server.py terminal instead.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dextertwin VR teleop</title>
+<style>
+  body { font-family: sans-serif; background: #111; color: #eee; padding: 24px; }
+  button { font-size: 22px; padding: 14px 24px; margin-right: 8px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<h1>Dextertwin VR teleop</h1>
+<p>Hold <b>grip</b> (side button) to move the arm. <b>Trigger</b> closes the gripper. <b>B</b> sends the arm home.</p>
+<button id="vrButton">Enter VR</button>
+<button id="passthroughButton">Enter passthrough</button>
+<p id="status">Press a button to start.</p>
+
+<script>
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+const MESSAGES_PER_SECOND = 30;
+
+// ---------------------------------------------------------------------------
+// Things we need to remember between frames
+// ---------------------------------------------------------------------------
+let gl;                  // the graphics context (WebXR needs one, even though we draw nothing)
+let floorSpace;          // the coordinate system: (0, 0, 0) is the floor under where you started
+let lastSendTime = 0;    // when we last sent a message (milliseconds)
+let waitingForServer = false;
+
+// ---------------------------------------------------------------------------
+// STEP 1: Start VR when a button is pressed
+// ---------------------------------------------------------------------------
+async function startVR(mode) {
+  if (!navigator.xr) {
+    document.getElementById('status').textContent = 'No WebXR here. Use the Quest Browser.';
+    return;
+  }
+  // mode is 'immersive-vr' (dark room) or 'immersive-ar' (passthrough: see the real room)
+  let session;
+  try {
+    session = await navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor'] });
+  } catch (err) {
+    document.getElementById('status').textContent = 'Could not start: ' + err.message;
+    return;
+  }
+
+  // WebXR insists on having something to draw on, so we give it an empty canvas.
+  gl = document.createElement('canvas').getContext('webgl', { xrCompatible: true });
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+
+  floorSpace = await session.requestReferenceSpace('local-floor');
+
+  // Ask the headset to call onFrame() every time it draws a new frame (about 72 times a second).
+  session.requestAnimationFrame(onFrame);
+}
+
+// ---------------------------------------------------------------------------
+// STEP 2: Every frame, read the right controller
+// ---------------------------------------------------------------------------
+function onFrame(time, frame) {
+  const session = frame.session;
+  session.requestAnimationFrame(onFrame);     // ask to be called again next frame
+
+  // Clear the screen (needed every frame, or the headset complains).
+  gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer);
+  gl.clearColor(0.1, 0.1, 0.1, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  // Don't send more than MESSAGES_PER_SECOND, and wait until the last message got through.
+  if (time - lastSendTime < 1000 / MESSAGES_PER_SECOND || waitingForServer) return;
+
+  // Look through the connected controllers and find the right-hand one.
+  for (const controller of session.inputSources) {
+    if (controller.handedness !== 'right' || !controller.gamepad) continue;
+
+    // Where is the controller? (meters, measured from the floor where you started)
+    const pose = frame.getPose(controller.gripSpace, floorSpace);
+    if (!pose) continue;      // the headset lost track of it for a moment
+    const p = pose.transform.position;
+
+    // Which buttons are pressed? On Quest: 0 = trigger, 1 = grip, 4 = A, 5 = B
+    const buttons = controller.gamepad.buttons;
+
+    const message = {
+      type: 'vr_controller',
+      pos: [p.x, p.y, p.z],              // VR directions: +x right, +y up, -z forward
+      trigger: buttons[0].value,          // 0.0 (not pulled) to 1.0 (fully pulled)
+      grip: buttons[1].value,             // 0.0 to 1.0
+      buttons: { a: buttons[4].pressed, b: buttons[5].pressed },
+    };
+    sendToServer(message);
+    lastSendTime = time;
+  }
+  // NEXT STEP (hand tracking): if controller.hand exists, you can read finger joints with
+  // frame.getJointPose(controller.hand.get('index-finger-tip'), floorSpace)
+}
+
+// ---------------------------------------------------------------------------
+// STEP 3: Send a message to vr_server.py
+// ---------------------------------------------------------------------------
+function sendToServer(message) {
+  waitingForServer = true;
+  fetch('/vr', {                         // '/vr' on the same computer that gave us this page
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(message),
+  })
+    .catch(() => {})                     // if one message fails, just try again next frame
+    .finally(() => { waitingForServer = false; });
+}
+
+document.getElementById('vrButton').onclick = () => startVR('immersive-vr');
+document.getElementById('passthroughButton').onclick = () => startVR('immersive-ar');
+</script>
+</body>
+</html>
